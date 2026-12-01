@@ -367,10 +367,31 @@ Si el paquete es privado hay que iniciar sesión antes con un token con permiso 
 
 ## Despliegue y operación en un host Linux (runbook)
 
-Escrito para Ubuntu Server (los comandos de instalación son los del procedimiento oficial de
-Docker para Ubuntu). El servidor **solo necesita Docker Engine y Docker Compose**: no hace
+**Verificado el 30/11/2026** en una máquina virtual `e2-micro` de Google Cloud (Ubuntu
+24.04.5 LTS, x86_64, 1 GB de RAM, 30 GB de disco), desplegando la imagen publicada por el CI y
+consultándola desde otra máquina. Los comandos de instalación son los del procedimiento oficial
+de Docker para Ubuntu. La imagen se construye para `amd64`: **no corre en servidores ARM**.
+
+El servidor **solo necesita Docker Engine y Docker Compose**: no hace
 falta Python, ni DVC, ni credenciales, porque la imagen es pública y ya trae el modelo adentro. El puerto `8000` tiene que ser alcanzable por quien vaya a consultar
 la API (en una VM en la nube, abrirlo en el firewall o en el grupo de seguridad).
+
+### 0. Preparar el servidor
+
+- **Memoria de respaldo** (recomendada con 1 GB de RAM):
+  ```bash
+  sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+  sudo mkswap /swapfile && sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+  ```
+- **En una VM recién creada** puede haber otro proceso instalando paquetes, y `apt-get` falla
+  con `Could not get lock`. No hay que borrar el archivo de bloqueo, solo esperar:
+  ```bash
+  while sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 5; done; echo LIBRE
+  ```
+- **Firewall (Google Cloud):** crear una regla de entrada que permita TCP `8000` hacia las
+  máquinas con la etiqueta de red `churn-api`. La API no tiene autenticación, así que en
+  "rangos de origen" conviene poner solo las IP que la van a consultar (`<IP>/32`).
 
 ### 1. Instalar Docker Engine y Git (una sola vez)
 
@@ -409,7 +430,7 @@ Si la imagen fuera privada, antes de `pull` hay que autenticarse con un token qu
 ### 3. Verificar
 
 ```bash
-docker compose ps                    # el estado debe decir "(healthy)"
+docker compose ps                    # debe decir "(healthy)"; en una VM chica tarda cerca de 1 minuto
 curl -s http://localhost:8000/health
 curl -s -X POST http://localhost:8000/predict -H "Content-Type: application/json" \
   -d @data/examples/predict_request_valid.json
@@ -442,7 +463,7 @@ automatizar (por ejemplo con `cron`).
 |---|---|
 | **Servicio caído** | `curl -fsS http://localhost:8000/health` falla, o `docker compose ps` muestra `unhealthy` o el contenedor ausente. El `HEALTHCHECK` de la imagen consulta `/health` cada 30 s |
 | **Errores HTTP** | Cada solicitud queda en el log con su `status_code`. Los 5xx: `docker compose logs --no-log-prefix \| grep -c '"status_code": 5'`. Los 4xx son entradas inválidas rechazadas |
-| **Aumento de latencia** | Cada solicitud registra `duration_ms` y la respuesta trae el header `X-Process-Time-ms`. Una predicción ronda los 10 ms; valores sostenidos de cientos de ms indican un problema |
+| **Aumento de latencia** | Cada solicitud registra `duration_ms` y la respuesta trae el header `X-Process-Time-ms`. En el servidor de referencia una predicción tarda ~10 ms, con picos aislados de 40 a 80 ms; la primera tras arrancar llegó a ~0,5 s y se observó un caso suelto de ~1,8 s. Valores **sostenidos** de cientos de ms indican un problema |
 | **Rastrear una solicitud puntual** | El `request_id` de la respuesta o del header `X-Request-ID` se busca en los logs: `docker compose logs --no-log-prefix \| grep <request_id>` |
 
 Esto cubre el estado del **servicio**. El estado del **modelo** (si los datos que llegan se
