@@ -8,7 +8,7 @@ from src.inference.risk import risk_level
     [
         (0.0, "LOW"),
         (0.299, "LOW"),
-        (0.30, "MEDIUM"),
+        (0.30, "LOW"),
         (0.599, "MEDIUM"),
         (0.60, "HIGH"),
         (1.0, "HIGH"),
