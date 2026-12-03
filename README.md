@@ -7,6 +7,52 @@ segundo cuatrimestre 2026.
 El proyecto evoluciona en tres entregas desde un modelo experimental hasta un
 servicio de Machine Learning desplegado y monitoreado, según la consigna del curso.
 
+**Equipo:** Ezequiel Suner y Thomas Palacio.
+
+## Resumen
+
+Un modelo de regresión logística estima la probabilidad de que un cliente abandone el servicio y
+la expone como API REST. El proyecto cubre el ciclo completo: datos versionados con DVC,
+experimentos y modelo registrados en MLflow, servicio con FastAPI, contenedor con Docker,
+integración continua con GitHub Actions, imagen publicada en GHCR, despliegue en un servidor
+Linux, logs con `request_id` y análisis de data drift con Evidently.
+
+```
+datos ──────▶ DVC + DagsHub ─┐
+código ─────▶ GitHub ────────┼─▶ MLflow + Model Registry ─▶ models/ ─▶ imagen Docker
+                             │                                             │
+                  GitHub Actions: pytest ─▶ docker build ─▶ prueba de humo ─▶ GHCR
+                                                                             │
+                              servidor Linux (Docker Compose) ◀─ docker pull ┘
+                                       │
+                                   POST /predict  ·  logs JSON con request_id  ·  /health
+                                       │
+                              data drift con Evidently (histórico vs producción)
+```
+
+### Enlaces y entregables
+
+| Qué | Dónde |
+|---|---|
+| Repositorio | https://github.com/esuner/customer-churn-ml |
+| Versión final | release y tag `v1.0.0` |
+| Imagen Docker | `ghcr.io/esuner/customer-churn-ml:1.0.0` (pública) |
+| Datos, experimentos y modelo registrado | https://dagshub.com/esuner/customer-churn-ml |
+| Reporte de drift | [`monitoring/reports/drift_report.html`](monitoring/reports/drift_report.html) (descargarlo y abrirlo en el navegador) |
+| Entregas anteriores | tags `entrega-1` y `entrega-2` |
+| Video técnico | se entrega junto con este repositorio |
+
+### Índice
+
+1. [Problema de negocio](#problema-de-negocio) · [Dataset](#dataset) · [Estructura](#estructura-del-repositorio)
+2. [Instalación](#instalación) · [Reproducir el entrenamiento](#reproducir-el-entrenamiento)
+3. [Experimentos y selección del modelo](#experimentos-y-selección-del-modelo) · [Trazabilidad](#trazabilidad)
+4. [Servicio de inferencia](#servicio-de-inferencia) (API, niveles de riesgo, Docker y tests)
+5. [CI/CD y versionado de imágenes](#cicd-y-versionado-de-imágenes)
+6. [Despliegue y operación en un host Linux (runbook)](#despliegue-y-operación-en-un-host-linux-runbook)
+7. [Monitoreo del modelo: data drift](#monitoreo-del-modelo-data-drift)
+8. [Estado del proyecto y Definition of Done](#estado-del-proyecto)
+
 ## Problema de negocio
 
 Estimar la probabilidad de abandono (`Churn`: Yes/No) de un cliente a partir de sus
@@ -184,7 +230,7 @@ la versión del modelo. Todos los runs se ejecutaron con el árbol de trabajo
 limpio (`git_dirty=False`). Para recuperar exactamente ese código y esos datos:
 `git checkout fcf2ef1` y `dvc pull`.
 
-## Servicio de inferencia (Entrega 2)
+## Servicio de inferencia
 
 La API expone el modelo registrado (`churn-classifier`, alias `candidate`) como
 servicio REST con FastAPI. Las transformaciones (imputación, escalado, one-hot)
@@ -204,6 +250,9 @@ docker compose up --build
 - API en `http://localhost:8000` y documentación Swagger en `http://localhost:8000/docs`.
 - En segundo plano: `docker compose up -d --build`. Estado: `docker compose ps`.
   Logs: `docker compose logs`. Detener: `docker compose down`.
+- Con `--build` la imagen se construye en tu máquina, y `/health` informa `app_version: dev`
+  y `git_commit: unknown`. Sin `--build`, Compose descarga la imagen publicada en GHCR (ver
+  la sección de CI/CD), que sí trae su versión y su commit.
 
 ### Probar la API
 
@@ -222,7 +271,7 @@ Invoke-RestMethod -Method Post -ContentType "application/json" -Body $body http:
 Respuesta esperada:
 
 ```json
-{"prediction": "CHURN", "probability": 0.9144, "risk_level": "HIGH", "model_version": "1"}
+{"prediction": "CHURN", "probability": 0.9144, "risk_level": "HIGH", "model_version": "1", "request_id": "0ee73157-2508-49ab-b50c-1ff8fd3c706b"}
 ```
 
 | Endpoint | Qué hace | Respuestas |
@@ -242,7 +291,13 @@ Respuesta esperada:
   `tenure`, `Contract` y `MonthlyCharges`.
 
 **Respuesta:** `prediction` (`CHURN` si la probabilidad es ≥ 0.5, el mismo corte
-con el que se evaluó el modelo), `probability`, `risk_level` y `model_version`.
+con el que se evaluó el modelo), `probability`, `risk_level`, `model_version` y
+`request_id`.
+
+**Identificador de solicitud:** cada pedido recibe un `request_id`. Si el cliente envía el
+header `X-Request-ID` (letras, números, `.`, `_` y `-`, hasta 64 caracteres) se respeta; si no,
+o si trae caracteres inválidos, se genera un UUID. Se devuelve en el cuerpo de `/predict` y en el
+header `X-Request-ID`, junto con `X-Process-Time-ms` (tiempo de procesamiento).
 
 ### Niveles de riesgo
 
@@ -287,8 +342,19 @@ Para publicar un modelo nuevo: registrarlo, mover el alias `candidate`, correr
   privilegios y tiene un `HEALTHCHECK` que consulta `/health`.
 - `.dockerignore` deja afuera `.env`, la configuración de DVC (donde está el
   token), los datos, los tests y `.git`: no hay secretos en la imagen.
-- Cada predicción se registra en el log (resultado, probabilidad, nivel de
-  riesgo y versión del modelo), sin incluir los datos del cliente.
+- **Logs estructurados**: una línea JSON por evento. Se registran el inicio y la parada del
+  servicio (con modelo, versión de la app y commit), cada predicción (resultado, probabilidad,
+  nivel de riesgo y versión del modelo) y cada solicitud (método, ruta, `status_code`,
+  `duration_ms`), todas con su `request_id`. Los errores internos se registran con su traza. Los
+  datos del cliente **no** se incluyen en los logs.
+- Variables que fija el build de la imagen: `APP_VERSION` y `GIT_COMMIT`, que devuelve `/health`.
+
+Ejemplo de las dos líneas que genera una predicción:
+
+```json
+{"timestamp": "2026-11-17T23:04:53+0000", "level": "INFO", "logger": "churn-api", "message": "prediction", "request_id": "validacion-001", "prediction": "CHURN", "probability": 0.9144, "risk_level": "HIGH", "model_version": "1"}
+{"timestamp": "2026-11-17T23:04:53+0000", "level": "INFO", "logger": "churn-api", "message": "request", "request_id": "validacion-001", "method": "POST", "path": "/predict", "status_code": 200, "duration_ms": 10.84, "model_version": "1"}
+```
 
 ### Tests
 
@@ -297,8 +363,8 @@ pip install -r requirements.txt
 python -m pytest
 ```
 
-Son 28 tests que corren en un par de segundos y no necesitan DVC ni credenciales
-(usan el modelo exportado y los ejemplos que están en Git):
+Son 40 tests que corren en pocos segundos y no necesitan DVC ni credenciales
+(usan el modelo exportado y los ejemplos que están en Git). El CI los corre en cada push:
 
 - Carga del modelo, con sus metadatos de trazabilidad.
 - Predicción válida: estructura y tipos de la respuesta, determinismo, y un
@@ -308,6 +374,10 @@ Son 28 tests que corren en un par de segundos y no necesitan DVC ni credenciales
   faltante, campo desconocido y cuerpo vacío (todos `422`).
 - Error interno simulado: responde `500` sin filtrar detalles.
 - Documentación Swagger accesible, y los cortes de `risk_level` en sus bordes.
+- Observabilidad: `request_id` generado, propagado y sanitizado, header de tiempo de
+  procesamiento, formato JSON de los logs, campos de cada log y que no incluyan datos del cliente.
+- Análisis de drift: la tabla de resultados cubre todas las variables, detecta un corrimiento
+  inyectado y no marca las variables estables (con datos sintéticos, sin depender de los CSV).
 
 ### Evidencia de punta a punta
 
@@ -316,12 +386,11 @@ git clone https://github.com/esuner/customer-churn-ml.git
 cd customer-churn-ml
 pip install -r requirements.txt
 python -m pytest
-docker build -t churn-api:entrega-2 .
-docker compose up -d
+docker compose up -d --build
 curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d @data/examples/predict_request_valid.json
 ```
 
-## CI/CD y versionado de imágenes (Entrega Final)
+## CI/CD y versionado de imágenes
 
 El workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) automatiza todo lo que hasta
 la Entrega 2 se hacía a mano. Tiene tres jobs encadenados con `needs`, de modo que **si los
@@ -332,6 +401,14 @@ tests fallan, el pipeline se corta y no se construye ni se publica nada**:
 | `Tests` | en cada push a `main`, en cada tag `v*` y en cada pull request | `checkout`, instala `requirements.txt` y corre `pytest` |
 | `Imagen Docker` | si pasaron los tests | construye la imagen, la **prueba levantándola** (`/health`, que el commit coincida, y un `/predict`) y la publica en GHCR. En pull requests construye y prueba, pero no publica |
 | `Release en GitHub` | solo con un tag `v*` | crea la release con la imagen y el commit |
+
+### Evidencia: un test fallido corta el pipeline
+
+Para comprobarlo se abrió el [pull request #1](https://github.com/esuner/customer-churn-ml/pull/1)
+desde la rama `demo-test-fallido`, que cambia a propósito la expectativa de un test de niveles
+de riesgo. El resultado: el job `Tests` **falla** en el paso `Correr pytest`, y `Imagen Docker`
+y `Release en GitHub` quedan **saltados**, de modo que no se construye ni se publica nada. El
+pull request se cerró sin fusionar y `main` no se tocó.
 
 ### Cómo se versionan las imágenes
 
@@ -469,7 +546,7 @@ automatizar (por ejemplo con `cron`).
 Esto cubre el estado del **servicio**. El estado del **modelo** (si los datos que llegan se
 parecen a los de entrenamiento) se analiza aparte, ver la sección de data drift.
 
-## Monitoreo del modelo: data drift (Entrega Final)
+## Monitoreo del modelo: data drift
 
 El monitoreo del servicio responde «¿funciona?». El monitoreo del modelo responde «¿el
 mundo sobre el que predice sigue pareciéndose al mundo con el que fue entrenado?». Para
@@ -571,48 +648,60 @@ negativo, y por qué se eligió `logreg_C1_balanced` como candidato (ver
 explicar conceptos y guiar la escritura del código; el diseño, las decisiones
 de negocio y la verificación de cada resultado fueron del equipo.
 
-## Estado del proyecto (al 01/11/2026)
+## Estado del proyecto
 
-### Hecho
-- [x] Dataset de la cátedra verificado (checksums) y organizado en `data/`.
-- [x] EDA — [notebooks/01_eda.ipynb](notebooks/01_eda.ipynb): ~26% churn,
-      los 26 faltantes de `TotalCharges` son clientes con `tenure==0` (se
-      imputan con 0), `customerID` excluido como predictor.
-- [x] Repositorio en GitHub con la estructura recomendada.
-- [x] Dataset versionado con **DVC**, remote en **DagsHub**.
-- [x] Partición train/test reproducible (`src/data/load_data.py`, estratificada,
-      `random_state=42`): 5.634 train / 1.409 test.
-- [x] Pipeline de preprocessing con `ColumnTransformer`
-      (`src/features/preprocessing.py`).
-- [x] Entrenamiento por script (`python -m src.training.train`) con baseline,
-      regresión logística y Random Forest; métricas en `src/evaluation/`.
-- [x] 7 runs registrados en MLflow/DagsHub con parámetros, métricas, modelo y
-      tags de trazabilidad.
-- [x] Modelo candidato registrado en el Model Registry.
-- [x] Prueba de reproducción por un segundo integrante: Thomas Palacio clonó
-      el repo, ejecutó `dvc pull` y corrió `python -m src.training.train` de
-      forma independiente, confirmando resultados equivalentes.
-- [x] Tag Git `entrega-1` sobre el commit final.
-- [x] Entrega 1 cerrada.
-- [x] Modelo exportado del Registry a `models/churn-classifier/` con su
-      metadato de trazabilidad.
-- [x] Capa de inferencia (`src/inference/`) y API FastAPI con `/health` y
-      `/predict`, contratos Pydantic y Swagger.
-- [x] Niveles de riesgo `LOW` / `MEDIUM` / `HIGH` con cortes justificados con datos.
-- [x] 28 tests con pytest.
-- [x] `Dockerfile`, `.dockerignore` y `compose.yaml`: imagen construida y
-      servicio levantado con `docker compose up`, con `/predict` respondiendo.
+Todo lo que pide la consigna está implementado y verificado. Esta versión del README
+corresponde a la entrega final (`v1.0.0`).
 
-### Pendiente para Entrega 2 (03/11/2026 — 19:00 h)
-- [ ] Prueba de reproducción por un segundo integrante (clonar, `pytest`,
-      `docker build`, `docker compose up`, `POST /predict`).
-- [ ] Tag Git `entrega-2` sobre el commit final.
+### Definition of Done
+
+| Punto de la consigna | Dónde se verifica |
+|---|---|
+| Código versionado en GitHub | Este repositorio |
+| Datos versionados con DVC y remote funcional | `data/**/*.dvc`, remote en DagsHub; `dvc pull` |
+| Experimentos registrados en MLflow | DagsHub → experimento `churn-model-comparison` (7 runs) |
+| Modelo identificado en el Model Registry | `churn-classifier` v1, alias `candidate` |
+| Run de origen identificable | Tag `source_run_id` del modelo y `models/churn-classifier/model_info.json` |
+| Entrenamiento sin depender de un notebook | `python -m src.training.train` |
+| Pipeline de preprocessing + modelo reproducible | `src/features/preprocessing.py`, `RANDOM_STATE = 42` |
+| Tests automáticos funcionando | 40 tests, `python -m pytest` |
+| FastAPI con `/health` y `/predict` | `app/main.py`, Swagger en `/docs` |
+| Contratos validados con Pydantic | `src/inference/schemas.py` |
+| Respuesta con predicción, probabilidad y versión de modelo | Ver "Servicio de inferencia" |
+| Dockerfile y `compose.yaml` funcionales | `Dockerfile`, `compose.yaml` |
+| Workflow de GitHub Actions operativo, con tests en CI | `.github/workflows/ci.yml`, pestaña Actions |
+| Imagen publicada en GHCR | `ghcr.io/esuner/customer-churn-ml` |
+| Release y tag explícitos | `v1.0.0`; también `entrega-1` y `entrega-2` |
+| Aplicación desplegada sobre Linux | Ver el runbook; verificada en una VM de Google Cloud |
+| Logs de inferencia con `request_id` | Ver "Logs estructurados" |
+| Health check verificable | `GET /health` y `HEALTHCHECK` de la imagen |
+| Análisis de data drift con Evidently | `monitoring/` y la sección de drift |
+| README y runbook completos | Este documento |
+| Video final de 12 a 15 minutos | Se entrega junto con este repositorio |
+
+### Qué se hizo en cada etapa
+
+- **Entrega 1 (`entrega-1`):** EDA, partición reproducible, pipeline de scikit-learn, 7
+  experimentos en MLflow comparados con validación cruzada, modelo candidato en el Registry y
+  datos con DVC. Un segundo integrante reprodujo el flujo completo.
+- **Entrega 2 (`entrega-2`):** modelo exportado del Registry, capa de inferencia, API con
+  contratos Pydantic, niveles de riesgo justificados con datos, tests, Dockerfile y Compose.
+- **Entrega final (`v1.0.0`):** `request_id`, tiempos y logs JSON; análisis de drift con
+  Evidently; workflow de CI/CD con prueba de humo del contenedor y publicación en GHCR con
+  tags de versión; release automática; runbook y despliegue verificado en un servidor Linux.
 
 ### Limitaciones conocidas
-- La comparación usa una única partición train/test; con más datos o tiempo se
-  reportarían intervalos de confianza.
-- El corte de decisión (0.5) no está optimizado contra costos reales de cada error.
-- La probabilidad devuelta no está calibrada (efecto de `class_weight="balanced"`);
-  por eso los niveles de riesgo se definieron con el churn observado.
-- La API no tiene autenticación, `request_id` ni logging estructurado, y corre con
-  un solo proceso: queda para la entrega final junto con CI/CD, despliegue y monitoreo.
+
+- **Modelo:** la comparación usa una única partición train/test, sin intervalos de confianza.
+  El corte de decisión (0.5) no está optimizado contra costos reales de cada error, y la
+  probabilidad no está calibrada (efecto de `class_weight="balanced"`), por eso los niveles de
+  riesgo se definieron con el churn observado.
+- **Servicio:** la API no tiene autenticación y corre con un solo proceso y una sola instancia.
+  No hay alertas automáticas: la detección de caídas, errores y latencia es por consulta.
+- **Despliegue:** se hace a mano en el servidor (`pull` y `up -d`); el CI publica la imagen
+  pero no despliega solo. El runbook se verificó en un único host (una VM `e2-micro` de Google
+  Cloud, con el firewall limitado a las IP de prueba).
+- **Drift:** el análisis es por lotes, se corre a demanda y no está programado. El lote de
+  producción es simulado y no tiene etiquetas, por lo que se detecta cambio en los datos pero no
+  se puede medir pérdida de performance.
+- **Reentrenamiento:** es manual. No hay una canalización que reentrene o recalibre el modelo.
